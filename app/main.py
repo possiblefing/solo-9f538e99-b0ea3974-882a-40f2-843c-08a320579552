@@ -12,8 +12,9 @@ import os
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 
+from . import encoding
 from .session import STREAMS, Session, SessionError, SessionManager
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
@@ -22,13 +23,30 @@ manager = SessionManager(DATA_DIR)
 app = FastAPI(
     title="部署日志双路分页器",
     summary="同一份部署日志：按级别查报错、按耗时下限查慢请求；单次解压、字节上限背压。",
-    version="0.1.0",
+    version="0.2.0",
 )
 
 
+class PrecisionJSONResponse(Response):
+    """保真 JSON 响应：Decimal（保留原始词法的数值）直接输出为 JSON 数字。
+
+    取页/重取接口在会话层已渲染好字节（渲染成功才推进交付进度），
+    这里原样透传；其余接口传入 dict 时用同一套编码渲染。
+    """
+
+    media_type = "application/json"
+
+    def render(self, content) -> bytes:
+        if isinstance(content, bytes):
+            return content
+        return encoding.dumps(content)
+
+
 @app.exception_handler(SessionError)
-async def _session_error_handler(_req, exc: SessionError) -> JSONResponse:
-    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+async def _session_error_handler(_req, exc: SessionError) -> PrecisionJSONResponse:
+    return PrecisionJSONResponse(
+        status_code=exc.status_code, content={"detail": str(exc)}
+    )
 
 
 @app.get("/", include_in_schema=False)
@@ -83,26 +101,40 @@ def delete_session(sid: str):
     return {"deleted": sid}
 
 
-@app.post("/sessions/{sid}/streams/{stream}/pages/next", tags=["pages"])
+@app.post(
+    "/sessions/{sid}/streams/{stream}/pages/next",
+    tags=["pages"],
+    response_class=PrecisionJSONResponse,
+)
 def next_page(
     sid: str,
     stream: str,
     limit: int | None = Query(None, description="本页行数上限，缺省用会话 page_size"),
 ):
-    """取下一页；可能触发续扫。暂停时返回 pause_line_no 与 staged_bytes。"""
+    """取下一页；可能触发续扫。暂停时返回 pause_line_no 与 staged_bytes。
+
+    页号与交付进度仅在响应渲染成功后推进；渲染失败时已暂存的行留给重试，
+    重试仍取同一批行、同一页号，不会跳行。
+    """
     sess = _get(sid)
     if limit is not None and limit < 1:
         raise HTTPException(status_code=422, detail="limit must be >= 1")
     with sess.lock:
-        return sess.next_page(stream, limit)
+        _payload, rendered = sess.next_page(stream, limit)
+    return PrecisionJSONResponse(rendered)
 
 
-@app.get("/sessions/{sid}/streams/{stream}/pages/{page_no}", tags=["pages"])
+@app.get(
+    "/sessions/{sid}/streams/{stream}/pages/{page_no}",
+    tags=["pages"],
+    response_class=PrecisionJSONResponse,
+)
 def refetch_page(sid: str, stream: str, page_no: int):
-    """按原页号重取未确认的页。"""
+    """按原页号重取未确认的页：行、行号、数值词法与首次交付完全一致。"""
     sess = _get(sid)
     with sess.lock:
-        return sess.get_page(stream, page_no)
+        _payload, rendered = sess.get_page(stream, page_no)
+    return PrecisionJSONResponse(rendered)
 
 
 @app.post("/sessions/{sid}/streams/{stream}/pages/{page_no}/ack", tags=["pages"])

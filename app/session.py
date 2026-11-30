@@ -13,17 +13,23 @@
 * 背压：staged_bytes + 下一行字节 > max_pending_bytes 时暂停扫描；
   任一路确认一页或取消后释放无人再等的正文，下次取页时若空间够就接着扫。
 * 短页：EOF、暂停、或另一路停读（取消）时，有结果即交付不足 page_size 的短页。
+* 数值保真：JSONL 中的浮点词法以 Decimal 保留原始词法（不经过 float），
+  高精度小数与超 float 范围的合法数值（如 1e400）都按原值作为 JSON 数字返回。
+* 原子交付：先构造并渲染完整响应，渲染成功后才登记页号、推进 delivered；
+  渲染失败时已暂存的行原样保留，客户端按原页号重试即可，不会跳行。
 """
 from __future__ import annotations
 
 import gzip
-import json
 import shutil
 import threading
 import uuid
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import IO
+
+from . import encoding
 
 ERRORS = "errors"
 SLOW = "slow"
@@ -152,7 +158,7 @@ class Session:
 
     def _match(self, body: bytes) -> set[str]:
         try:
-            obj = json.loads(body)
+            obj = encoding.loads(body)
         except ValueError:
             return set()
         if not isinstance(obj, dict):
@@ -162,7 +168,8 @@ class Session:
         if isinstance(lvl, str) and lvl.upper() == self.level.upper():
             hit.add(ERRORS)
         dur = obj.get("duration_ms")
-        if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+        # int / Decimal 都是 JSON 数值（Decimal 保留原始词法）；bool 不是数值
+        if isinstance(dur, (int, Decimal)) and not isinstance(dur, bool):
             if dur >= self.min_duration_ms:
                 hit.add(SLOW)
         return hit & self._active_streams()
@@ -211,7 +218,7 @@ class Session:
     def _row(self, line_no: int) -> dict:
         line = self.lines[line_no]
         try:
-            body = json.loads(line.body)
+            body = encoding.loads(line.body)
         except ValueError:  # 命中行必为合法 JSON，兜底而已
             body = line.body.decode("utf-8", "replace")
         return {"line_no": line_no, "bytes": len(line.body), "body": body}
@@ -233,7 +240,12 @@ class Session:
             "broken": self.broken,
         }
 
-    def next_page(self, stream: str, limit: int | None = None) -> dict:
+    def next_page(self, stream: str, limit: int | None = None) -> tuple[dict, bytes]:
+        """取下一页，返回 (响应字典, 已渲染的响应字节)。
+
+        扫描与暂存先行；页号登记、delivered 推进只在整页响应渲染成功后提交——
+        渲染失败时暂存行原样保留，进度不动，客户端重试仍取同一批行、同一页号。
+        """
         st = self._stream(stream)
         if st.cancelled:
             raise StreamCancelled(f"stream {stream!r} has been cancelled")
@@ -244,13 +256,17 @@ class Session:
         page_no: int | None = None
         if take:
             page_no = st.next_page_no
-            st.next_page_no += 1
+        payload = self._payload(st, page_no, rows, need)
+        # 先渲染：任何失败都在提交前抛出，已暂存的行留给重试，进度不推进
+        rendered = encoding.dumps(payload)
+        if take:
             st.pages[page_no] = Page(page_no, list(take))
             st.delivered += len(take)
-        return self._payload(st, page_no, rows, need)
+            st.next_page_no += 1
+        return payload, rendered
 
-    def get_page(self, stream: str, page_no: int) -> dict:
-        """按原页号重取未确认的页。"""
+    def get_page(self, stream: str, page_no: int) -> tuple[dict, bytes]:
+        """按原页号重取未确认的页；同样先渲染再返回，不改动任何进度。"""
         st = self._stream(stream)
         page = st.pages.get(page_no)
         if page is None:
@@ -262,7 +278,7 @@ class Session:
         rows = [self._row(no) for no in page.line_nos]
         payload = self._payload(st, page_no, rows, self.page_size)
         payload["refetch"] = True
-        return payload
+        return payload, encoding.dumps(payload)
 
     def ack_page(self, stream: str, page_no: int) -> dict:
         """确认一页：释放该页中不再有人等的正文。"""
